@@ -14,6 +14,7 @@ from midi_router.config import (
     ConfigError,
     load_config,
 )
+from midi_router.config import save_config as persist_config
 from midi_router.models import Route
 from midi_router.router import MidiBackend, MidiRouter, build_router
 
@@ -108,7 +109,7 @@ def build_mcp_server(router: MidiRouter) -> MCPServer:
         """Persist the active route set as a named config in YAML."""
         config = load_config()
         config.configs[name] = [ar.route for ar in router.active_routes()]
-        save_config(config)
+        persist_config(config)
         return {"saved": name}
 
     @mcp.tool()
@@ -118,7 +119,7 @@ def build_mcp_server(router: MidiRouter) -> MCPServer:
         if name not in config.configs:
             raise ConfigError(f"no saved config named {name!r}")
         del config.configs[name]
-        save_config(config)
+        persist_config(config)
         return {"deleted": name}
 
     @mcp.tool()
