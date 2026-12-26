@@ -15,4 +15,4 @@ def test_open_input_disables_all_message_filters() -> None:
     midi_in.get_ports.return_value = ["Fake Device"]
     with patch("midi_router.rtmidi_backend.rtmidi.MidiIn", return_value=midi_in):
         RtMidiBackend().open_input("Fake Device", lambda port, msg: None)
-    midi_in.ignore_types.assert_called_once_with(sysex=False, timing=False, sensing=False)
+    midi_in.ignore_types.assert_called_once_with(sysex=False, timing=False, active_sense=False)
