@@ -22,6 +22,9 @@ class RtMidiBackend(MidiBackend):
 
     def open_input(self, port_name: str, callback) -> None:
         midi_in = rtmidi.MidiIn()
+        # rtmidi discards timing (clock/start/stop/continue), sensing and sysex
+        # by default; a router must forward every one of those.
+        midi_in.ignore_types(sysex=False, timing=False, sensing=False)
         index = midi_in.get_ports().index(port_name)
         midi_in.open_port(index)
         midi_in.set_callback(
