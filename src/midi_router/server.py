@@ -8,6 +8,7 @@ from typing import Annotated
 from mcp.server import MCPServer
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl, Field
 
 from midi_router.config import (
@@ -274,6 +275,9 @@ def main() -> None:
         streamable_http_path="/mcp",
         json_response=True,
         stateless_http=True,
+        transport_security=TransportSecuritySettings(
+            allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*", "midi.neel.sh"]
+        ),
     )
 
 
