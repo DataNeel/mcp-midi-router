@@ -25,6 +25,8 @@ export MCP_MIDI_TOKEN="$(openssl rand -hex 32)"   # the single bearer token
 Serves MCP streamable HTTP (stateless, JSON responses) at
 `http://127.0.0.1:8000/mcp`. Clients send `Authorization: Bearer <token>` on
 every request; missing or invalid tokens get `401` with `WWW-Authenticate`.
+`MCP_MIDI_PUBLIC_URL` overrides the advertised resource URL (default
+`https://midi.neel.sh/mcp`).
 
 On start the server loads `~/.midi-router/config.yaml` (creating the shipped
 default on first run) and re-applies `defaults.config`.
@@ -73,17 +75,48 @@ no echo-back, enforced at validation and again at dispatch), `types` ⊆
 
 ## Cloudflare Tunnel
 
-Add an ingress rule for `midi.neel.sh` → `http://127.0.0.1:8000` to the
-existing `~/.cloudflared/config.yml` **above** the final catch-all, then:
+The deployed tunnel (`midi-router`, hostname `midi.neel.sh`) is **remotely
+managed**: its ingress config lives in Cloudflare (set through the API or
+dashboard), not in a local YAML file, and the connector authenticates with a
+tunnel token rather than `cert.pem`.
 
-```sh
-cloudflared tunnel --config ~/.cloudflared/config.yml ingress validate
-cloudflared tunnel route dns <TUNNEL_NAME> midi.neel.sh   # one-time; needs cert.pem
-# restart the tunnel, then verify from outside the LAN:
-curl -s -o /dev/null -w '%{http_code}\n' https://midi.neel.sh/mcp   # expect 401
-```
+Setup, done once through the API with a token granting `Tunnel Edit` on the
+account plus `DNS Edit` / `Zone Read` on the zone:
+
+1. Create the tunnel: `POST /accounts/<account_id>/cfd_tunnel` with
+   `{"name": "midi-router", "config_src": "cloudflare"}`.
+2. Set ingress with `PUT /accounts/<account_id>/cfd_tunnel/<id>/configurations`:
+   `[ {"hostname": "midi.neel.sh", "service": "http://localhost:8000"},
+   {"service": "http_status:404"} ]`.
+3. Point DNS at it: proxied `CNAME midi.neel.sh → <tunnel-id>.cfargotunnel.com`.
+4. Fetch the connector token (`GET .../cfd_tunnel/<id>/token`) and store it at
+   `~/.cloudflared/midi-router-token.txt` (mode 600).
+5. Run the connector:
+   `cloudflared tunnel run --token=$(cat ~/.cloudflared/midi-router-token.txt)`.
+
+Notes:
+
+- The server's DNS-rebinding guard only accepts localhost `Host` headers by
+default. `main()` passes `TransportSecuritySettings` so `midi.neel.sh` is
+allowed too; any new public hostname must be added to that allowlist.
+- The connector and the server are foreground processes today — neither
+auto-starts at login or reboot (launchd services are planned, see Packaging).
+- Verify from outside the LAN:
+  `curl -s -o /dev/null -w '%{http_code}\n' https://midi.neel.sh/mcp` → expect `401`.
+- The bearer token lives only in the server's `MCP_MIDI_TOKEN` environment
+variable. Rotate it by restarting the server with a new value; every client
+updates its token to match.
 
 Point the MCP client at `https://midi.neel.sh/mcp` with the bearer token.
+
+## Packaging (planned)
+
+Distribution goal: a self-contained install for other Macs — an installer
+script (uv-managed Python, config and token bootstrap, launchd services so
+the server — and optionally the tunnel connector — start at login) rather
+than a frozen `.app`. Localhost-first by default; the Cloudflare Tunnel is an
+opt-in remote-access step because it requires each user's own Cloudflare
+account and zone. Not yet designed or implemented.
 
 ## Development
 
