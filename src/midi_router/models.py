@@ -14,10 +14,17 @@ REALTIME_TYPES: frozenset[str] = frozenset({"clock", "transport"})
 
 
 class Device(BaseModel):
-    """A stable device name mapped to a CoreMIDI port-name substring."""
+    """A stable device name mapped to a CoreMIDI port-name substring.
+
+    role/channels/notes are the setup-record annotations: optional, free-form,
+    and never read by routing — exclude_none keeps older YAML documents valid.
+    """
 
     kind: Literal["virtual", "hardware"] = "hardware"
     port_name: str
+    role: str | None = None
+    channels: dict[str, int] | None = None
+    notes: str | None = None
 
 
 class Route(BaseModel):

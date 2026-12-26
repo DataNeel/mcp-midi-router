@@ -139,3 +139,43 @@ def test_save_config_tool_applies_by_name_after_reload(server_with_tmp_config):
 
     status = call_tool(url, "get_status")
     assert "zoia" in status
+
+
+def test_update_device_persists_annotations(server_with_tmp_config):
+    """update_device writes annotations through persist_config; a fresh
+    load_config (new server request) returns them."""
+    from midi_router.config import load_config as fresh_load
+
+    url, config_path = server_with_tmp_config
+    call_tool(
+        url,
+        "update_device",
+        {"name": "digitakt", "role": "clock source", "channels": {"ch1": 10}, "notes": "master"},
+    )
+
+    text = config_path.read_text()
+    assert "clock source" in text
+    assert "master" in text
+
+    device = fresh_load(config_path).devices["digitakt"]
+    assert device.role == "clock source"
+    assert device.channels == {"ch1": 10}
+    assert device.notes == "master"
+
+    # port_name must not be editable through this tool
+    assert device.port_name == "Digitakt 2"
+
+
+def test_update_device_unknown_name_errors(server_with_tmp_config):
+    url, _ = server_with_tmp_config
+    r = httpx.post(
+        url,
+        json=rpc("tools/call", {"name": "update_device", "arguments": {"name": "nope"}}),
+        headers={"Authorization": f"Bearer {TOKEN}"},
+        timeout=10,
+    )
+    result = r.json()["result"]
+    assert result["isError"]
+    # The SDK wraps tool exceptions as "Error executing tool <name>"; the
+    # ConfigError itself is logged, not surfaced in the response text.
+    assert "update_device" in result["content"][0]["text"]

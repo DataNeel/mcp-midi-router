@@ -14,7 +14,13 @@ from midi_router.config import (
     validate_routes,
 )
 from midi_router.models import Device, Route
-from midi_router.router import build_router, message_type, route_applies, transform
+from midi_router.router import (
+    build_router,
+    message_type,
+    route_applies,
+    transform,
+    validate_msg_bytes,
+)
 
 # -- YAML round-trip and persistence -----------------------------------------
 
@@ -223,3 +229,127 @@ def test_get_status_reflects_live_enumeration(router, backend):
     warnings = router.add_route(Route(**{"from": "iac", "to": ["digitakt"], "types": ["channel"]}))
     assert warnings == []
     assert router.status()[-1]["dest_ports"] == ["Digitakt 2"]
+
+
+# -- rescan: hot-plug healing --------------------------------------------------
+
+
+def test_rescan_heals_route_after_hotplug(backend):
+    """Route applied while syntakt was unplugged goes active after rescan."""
+    backend.output_ports.remove("Syntakt")
+    backend.input_ports.remove("Syntakt")
+    router = build_router(default_config(), backend)
+    router.start()
+    digitakt_route = next(r for r in router.status() if r["from"] == "digitakt")
+    assert "syntakt" in digitakt_route["unresolved"]
+    assert "Syntakt" not in digitakt_route["dest_ports"]
+
+    # Hardware gets plugged in: enumeration is live, resolution was stale.
+    backend.output_ports.append("Syntakt")
+    backend.input_ports.append("Syntakt")
+    warnings = router.rescan()
+    assert warnings == []
+    healed = next(r for r in router.status() if r["from"] == "digitakt")
+    assert healed["active"]
+    assert "Syntakt" in healed["dest_ports"]
+    assert healed["unresolved"] == []
+    router.stop()
+
+
+def test_rescan_preserves_route_set(router, backend):
+    """Rescan re-applies exactly the current routes, no additions or losses."""
+    router.add_route(Route(**{"from": "zoia", "to": ["syntakt"], "types": ["channel"]}))
+    before = router.status()
+    router.rescan()
+    after = router.status()
+    assert [(r["from"], tuple(r["to"])) for r in after] == [
+        (r["from"], tuple(r["to"])) for r in before
+    ]
+
+
+# -- direct send ---------------------------------------------------------------
+
+
+def test_direct_send_reaches_port_without_route(router, backend):
+    """send_direct lands on the destination with no route configured for it."""
+    router.send_direct("MiniFreak", [0x90, 0x3C, 0x64])
+    drain(router)
+    assert [0x90, 0x3C, 0x64] in backend.sent_to("MiniFreak")
+
+
+def test_direct_send_bypasses_no_echo(router, backend):
+    """A direct send to the message's own source port is delivered, not dropped."""
+    router.send_direct("Digitakt 2", [0x90, 0x3C, 0x64])
+    drain(router)
+    assert [0x90, 0x3C, 0x64] in backend.sent_to("Digitakt 2")
+
+
+def test_direct_send_does_not_leapfrog_routed_traffic(router, backend):
+    """A direct send enqueued after routed messages arrives after them."""
+    backend.feed("Digitakt 2", [0x90, 0x10, 0x40])
+    backend.feed("Digitakt 2", [0x90, 0x20, 0x40])
+    router.send_direct("Syntakt", [0x90, 0x30, 0x40])
+    drain(router)
+    sent = backend.sent_to("Syntakt")
+    assert sent.index([0x90, 0x10, 0x40]) < sent.index([0x90, 0x30, 0x40])
+    assert sent.index([0x90, 0x20, 0x40]) < sent.index([0x90, 0x30, 0x40])
+
+
+def test_send_tool_byte_validation():
+    """The send tool's byte validation rejects empty and out-of-range input."""
+    with pytest.raises(ConfigError):
+        validate_msg_bytes([])
+    with pytest.raises(ConfigError):
+        validate_msg_bytes([0x90, 256])
+    with pytest.raises(ConfigError):
+        validate_msg_bytes([0x90, -1])
+    assert validate_msg_bytes([0x90, 0x3C, 0x64]) == [0x90, 0x3C, 0x64]
+
+
+# -- health ---------------------------------------------------------------------
+
+
+def test_health_counters_grow_after_routed_traffic(router, backend):
+    """message_counts keys by (source_port, dest_port) and grows with traffic."""
+    backend.feed("Digitakt 2", [0xF8])
+    backend.feed("Digitakt 2", [0xF8])
+    drain(router)
+    counts = router.health()["message_counts"]
+    assert counts["Digitakt 2 -> Syntakt"] == 2
+    assert counts["Digitakt 2 -> MiniFreak"] == 2
+
+
+def test_health_roster_reflects_presence(backend):
+    """Roster reports connected only when resolve_port finds the device now."""
+    backend.output_ports.remove("MiniFreak")
+    router = build_router(default_config(), backend)
+    router.start()
+    roster = {entry["device"]: entry for entry in router.health()["roster"]}
+    assert roster["digitakt"]["connected"] is True
+    assert roster["minifreak"]["connected"] is False
+    assert roster["minifreak"]["expected"] == "MiniFreak"
+    router.stop()
+
+
+def test_health_error_ring_records_send_failure(router, backend):
+    """A backend send failure lands in recent_errors and kills nothing."""
+    original_send = backend.send
+
+    def failing_send(port_name, msg):
+        if port_name == "Syntakt":
+            raise ValueError("port vanished")
+        original_send(port_name, msg)
+
+    backend.send = failing_send
+    backend.feed("Digitakt 2", [0xF8])
+    drain(router)
+    errors = router.health()["recent_errors"]
+    assert len(errors) == 1
+    assert errors[0]["source_port"] == "Digitakt 2"
+    assert "port vanished" in errors[0]["error"]
+    assert errors[0]["msg"] == [0xF8]
+    # The sender thread survived: a later message to a healthy port still flows.
+    backend.send = original_send
+    backend.feed("Digitakt 2", [0xF8])
+    drain(router)
+    assert [0xF8] in backend.sent_to("MiniFreak")

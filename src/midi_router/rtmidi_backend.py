@@ -22,11 +22,17 @@ class RtMidiBackend(MidiBackend):
 
     def open_input(self, port_name: str, callback) -> None:
         midi_in = rtmidi.MidiIn()
+        # rtmidi discards timing (clock/start/stop/continue), sensing and sysex
+        # by default; a router must forward every one of those.
+        midi_in.ignore_types(sysex=False, timing=False, active_sense=False)
         index = midi_in.get_ports().index(port_name)
         midi_in.open_port(index)
-        midi_in.set_callback(
-            lambda msg_and_delta, _port=port_name: callback(_port, msg_and_delta[0])
-        )
+        # python-rtmidi 1.5.8 invokes the callback as callback(event, data) where
+        # event is a (message, time_delta) pair. Bind the port name keyword-only
+        # AFTER *_, so rtmidi's positional `data` argument can never clobber it
+        # (the previous binding replaced the port name with None and every
+        # message matched no route).
+        midi_in.set_callback(lambda event, *_, _port=port_name: callback(_port, event[0]))
         self._inputs[port_name] = midi_in
 
     def open_output(self, port_name: str) -> None:

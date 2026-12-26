@@ -91,6 +91,11 @@ def test_tool_call_with_bearer_token(live_server):
         "delete_config",
         "list_configs",
         "restore_default",
+        "rescan",
+        "send",
+        "get_health",
+        "get_setup",
+        "update_device",
     }
 
 
@@ -121,3 +126,30 @@ def test_add_route_over_http(live_server):
     )
     assert response.status_code == 200
     assert "zoia -> ['syntakt']" in response.json()["result"]["content"][0]["text"]
+
+
+def test_get_setup_over_http(live_server):
+    url, _ = live_server
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    response = httpx.post(
+        url, json=rpc("tools/call", {"name": "get_setup", "arguments": {}}), headers=headers
+    )
+    assert response.status_code == 200
+    text = response.json()["result"]["content"][0]["text"]
+    assert "digitakt" in text
+    assert "digitakt-clock" in text
+
+
+def test_setup_resource_over_http(live_server):
+    """resource://setup lists and reads over the same authenticated transport."""
+    url, _ = live_server
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    listed = httpx.post(url, json=rpc("resources/list"), headers=headers)
+    assert listed.status_code == 200
+    uris = [r["uri"] for r in listed.json()["result"]["resources"]]
+    assert "resource://setup" in uris
+
+    read = httpx.post(url, json=rpc("resources/read", {"uri": "resource://setup"}), headers=headers)
+    assert read.status_code == 200
+    text = read.json()["result"]["contents"][0]["text"]
+    assert "digitakt" in text

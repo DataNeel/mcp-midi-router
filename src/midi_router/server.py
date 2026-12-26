@@ -8,15 +8,17 @@ from typing import Annotated
 from mcp.server import MCPServer
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl, Field
 
 from midi_router.config import (
     ConfigError,
     load_config,
+    resolve_port,
 )
 from midi_router.config import save_config as persist_config
 from midi_router.models import Route
-from midi_router.router import MidiBackend, MidiRouter, build_router
+from midi_router.router import MidiBackend, MidiRouter, build_router, validate_msg_bytes
 
 PUBLIC_URL = os.environ.get("MCP_MIDI_PUBLIC_URL", "https://midi.neel.sh/mcp")
 
@@ -135,6 +137,100 @@ def build_mcp_server(router: MidiRouter) -> MCPServer:
         warnings = router.apply_routes(_named_routes(name))
         return {"applied": name, "warnings": warnings}
 
+    @mcp.tool()
+    def rescan() -> dict:
+        """Re-resolve every active route against a fresh CoreMIDI enumeration.
+
+        Call after hot-plugging hardware. Heals routes left inactive by a
+        device that was unplugged at apply time. Handles for vanished ports
+        are never closed (documented limitation).
+        """
+        warnings = router.rescan()
+        return {"rescanned": True, "warnings": warnings, "routes": router.status()}
+
+    @mcp.tool()
+    def send(device: str, msg: list[int]) -> dict:
+        """Send one MIDI message directly to a named device, bypassing routes.
+
+        Deliberately bypasses routes, type/channel filters, and no-echo.
+        Thread-safe: the actual send happens on the router's sender thread.
+        """
+        msg = validate_msg_bytes(msg)
+        config = load_config()
+        if device not in config.devices:
+            raise ConfigError(f"unknown device: {device!r}")
+        port = resolve_port(router.output_ports(), config.devices[device])
+        if port is None:
+            return {
+                "sent": False,
+                "device": device,
+                "warning": f"device {device!r} not connected; message not sent",
+            }
+        router.send_direct(port, msg)
+        return {"sent": True, "device": device, "port": port, "msg": msg}
+
+    @mcp.tool()
+    def get_health() -> dict:
+        """Device roster (expected vs connected), unresolved routes, message
+        counts per (source, destination) pair, and recent dispatch errors."""
+        return router.health()
+
+    @mcp.tool()
+    def get_setup() -> dict:
+        """The full setup record: devices with annotations, named configs, defaults."""
+        config = load_config()
+        return {
+            "defaults": config.defaults,
+            "devices": {
+                name: device.model_dump(mode="json", exclude_none=True)
+                for name, device in config.devices.items()
+            },
+            "configs": sorted(config.configs),
+        }
+
+    @mcp.tool()
+    def update_device(
+        name: str,
+        role: str | None = None,
+        channels: dict[str, int] | None = None,
+        notes: str | None = None,
+    ) -> dict:
+        """Update a device's setup-record annotations (role, channels, notes).
+
+        Annotations only — port_name is not editable here; port-name changes
+        take effect at restart.
+        """
+        config = load_config()
+        if name not in config.devices:
+            raise ConfigError(f"unknown device: {name!r}")
+        device = config.devices[name]
+        if role is not None:
+            device.role = role
+        if channels is not None:
+            device.channels = channels
+        if notes is not None:
+            device.notes = notes
+        persist_config(config)
+        return {"updated": name, "device": device.model_dump(mode="json", exclude_none=True)}
+
+    @mcp.resource("resource://setup")
+    def setup_resource() -> str:
+        """The setup record as JSON — same document as the get_setup tool."""
+        import json
+
+        config = load_config()
+        return json.dumps(
+            {
+                "defaults": config.defaults,
+                "devices": {
+                    name: device.model_dump(mode="json", exclude_none=True)
+                    for name, device in config.devices.items()
+                },
+                "configs": sorted(config.configs),
+            },
+            indent=2,
+        )
+
     return mcp
 
 
@@ -179,6 +275,9 @@ def main() -> None:
         streamable_http_path="/mcp",
         json_response=True,
         stateless_http=True,
+        transport_security=TransportSecuritySettings(
+            allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*", "midi.neel.sh"]
+        ),
     )
 
 
