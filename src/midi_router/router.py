@@ -14,6 +14,8 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
+from collections import deque
 from dataclasses import dataclass, field
 
 from midi_router.config import ConfigError, resolve_port, validate_routes
@@ -27,6 +29,8 @@ CLOCK = 0xF8
 TRANSPORT_BYTES = frozenset({0xFA, 0xFB, 0xFC, 0xF2})  # start / continue / stop / song position
 
 SENDER_POLL_SECONDS = 0.1
+
+RECENT_ERRORS_MAX = 20
 
 
 def message_type(msg: list[int]) -> str:
@@ -46,6 +50,13 @@ def channel_of(msg: list[int]) -> int:
     return (msg[0] & 0x0F) + 1
 
 
+def validate_msg_bytes(msg: list[int]) -> list[int]:
+    """Reject empty messages and out-of-range bytes; return the message as-is."""
+    if not msg or not all(isinstance(b, int) and 0 <= b <= 255 for b in msg):
+        raise ConfigError("msg must be a non-empty list of bytes (0-255)")
+    return msg
+
+
 def route_applies(route: Route, msg_type: str, msg: list[int]) -> bool:
     """Type filter, plus the channel filter for channel messages."""
     if msg_type not in route.types:
@@ -62,6 +73,28 @@ def transform(route: Route, msg: list[int]) -> list[int]:
         if mapped is not None:
             return [(msg[0] & 0xF0) | (mapped - 1), *msg[1:]]
     return msg
+
+
+@dataclass
+class QueuedMessage:
+    """One sender-queue item. kind='route' goes through _dispatch; kind='direct'
+    goes straight to backend.send on the sender thread (bypassing routes,
+    filters, and no-echo). One queue keeps direct sends from leapfrogging
+    routed traffic already bound for the same port."""
+
+    kind: str
+    port: str
+    msg: list[int]
+
+
+@dataclass
+class DispatchError:
+    """One entry of the recent-errors ring."""
+
+    timestamp: float
+    source_port: str
+    msg: list[int]
+    error: str
 
 
 @dataclass
@@ -106,13 +139,18 @@ class MidiRouter:
     def __init__(self, config: Config, backend: MidiBackend) -> None:
         self._config = config
         self._backend = backend
-        self._queue: queue.Queue[tuple[str, list[int]]] = queue.Queue()
+        self._queue: queue.Queue[QueuedMessage] = queue.Queue()
         self._stop = threading.Event()
         self._sender: threading.Thread | None = None
         self._routes: list[ActiveRoute] = []
         self._lock = threading.Lock()
         self._open_inputs: set[str] = set()
         self._open_outputs: set[str] = set()
+        # Health state: written by the sender thread, read by tool threads.
+        # Keyed by (source_port, dest_port) — ActiveRoute has no stable identity
+        # across re-applies, so route objects cannot key anything durable.
+        self._message_counts: dict[tuple[str, str], int] = {}
+        self._recent_errors: deque[DispatchError] = deque(maxlen=RECENT_ERRORS_MAX)
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -169,6 +207,18 @@ class MidiRouter:
         with self._lock:
             current = [ar.route for ar in self._routes]
         return self.apply_routes([*current, route])
+
+    def rescan(self) -> list[str]:
+        """Re-resolve every active route against a fresh port enumeration.
+
+        Heals routes left inactive by a device unplugged at apply time and
+        picks up hardware hot-plugged since. Known limitation: handles for
+        vanished ports are never closed — open inputs and outputs only grow
+        until stop().
+        """
+        with self._lock:
+            current = [ar.route for ar in self._routes]
+        return self.apply_routes(current)
 
     def _resolve(
         self, route: Route, input_ports: list[str], output_ports: list[str]
@@ -240,24 +290,84 @@ class MidiRouter:
         """Fresh enumeration of live output port names."""
         return self._backend.get_output_ports()
 
+    def health(self) -> dict:
+        """Device roster, unresolved-route count, message counts, recent errors.
+
+        'Connected' means resolve_port finds the device in a fresh output
+        enumeration right now — not that a handle is open.
+        """
+        output_ports = self._backend.get_output_ports()
+        roster = []
+        for name, device in self._config.devices.items():
+            port = resolve_port(output_ports, device)
+            roster.append(
+                {
+                    "device": name,
+                    "kind": device.kind,
+                    "expected": device.port_name,
+                    "connected": port is not None,
+                    "port": port,
+                }
+            )
+        with self._lock:
+            unresolved = sum(1 for ar in self._routes if ar.source_port is None or ar.unresolved)
+            counts = {f"{src} -> {dst}": n for (src, dst), n in self._message_counts.items()}
+            errors = [
+                {
+                    "timestamp": e.timestamp,
+                    "source_port": e.source_port,
+                    "msg": e.msg,
+                    "error": e.error,
+                }
+                for e in self._recent_errors
+            ]
+        return {
+            "roster": roster,
+            "unresolved_routes": unresolved,
+            "message_counts": counts,
+            "recent_errors": errors,
+        }
+
     # -- message flow --------------------------------------------------------
 
     def on_message(self, source_port: str, msg: list[int]) -> None:
         """Callback entry point: validate, copy, enqueue. Never touches MidiOut."""
         if not msg or not all(isinstance(b, int) for b in msg):
             return
-        self._queue.put((source_port, list(msg)))
+        self._queue.put(QueuedMessage(kind="route", port=source_port, msg=list(msg)))
+
+    def send_direct(self, dest_port: str, msg: list[int]) -> None:
+        """Enqueue a direct send to one resolved output port.
+
+        Called from tool threads; the actual backend.send happens on the
+        sender thread, preserving the one-sender invariant (rtmidi 1.5.8
+        MidiOut is not thread-safe). Deliberately bypasses routes, filters,
+        and no-echo.
+        """
+        self._queue.put(QueuedMessage(kind="direct", port=dest_port, msg=list(msg)))
 
     def _sender_loop(self) -> None:
         while not self._stop.is_set():
             try:
-                source_port, msg = self._queue.get(timeout=SENDER_POLL_SECONDS)
+                item = self._queue.get(timeout=SENDER_POLL_SECONDS)
             except queue.Empty:
                 continue
             try:
-                self._dispatch(source_port, msg)
-            except Exception:  # noqa: BLE001 - a bad send must not kill the sender
-                logger.exception("dispatch failed for %s from %s", msg, source_port)
+                if item.kind == "direct":
+                    self._backend.send(item.port, item.msg)
+                else:
+                    self._dispatch(item.port, item.msg)
+            except Exception as exc:  # noqa: BLE001 - a bad send must not kill the sender
+                logger.exception("dispatch failed for %s from %s", item.msg, item.port)
+                with self._lock:
+                    self._recent_errors.append(
+                        DispatchError(
+                            timestamp=time.time(),
+                            source_port=item.port,
+                            msg=item.msg,
+                            error=f"{type(exc).__name__}: {exc}",
+                        )
+                    )
 
     def _dispatch(self, source_port: str, msg: list[int]) -> None:
         """Fan out to every matching destination except the message's own port."""
@@ -275,6 +385,10 @@ class MidiRouter:
                 if dest == source_port:
                     continue
                 self._backend.send(dest, out_msg)
+                with self._lock:
+                    self._message_counts[(source_port, dest)] = (
+                        self._message_counts.get((source_port, dest), 0) + 1
+                    )
 
 
 def build_router(config: Config, backend: MidiBackend) -> MidiRouter:
